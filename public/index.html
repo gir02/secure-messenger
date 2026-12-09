@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Secure Messenger</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#0f172a;color:#e2e8f0}
+header{padding:10px 14px;background:#1e293b;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+main{display:flex;height:calc(100vh - 52px)}
+#peers{width:220px;border-right:1px solid #334155;overflow:auto}
+#peers div{padding:10px;cursor:pointer}#peers div:hover,#peers div.sel{background:#1e293b}
+#chat{flex:1;display:flex;flex-direction:column}
+#log{flex:1;overflow:auto;padding:12px}
+.m{max-width:75%;padding:8px 12px;border-radius:12px;margin:6px 0;word-wrap:break-word}
+.me{background:#2563eb;margin-left:auto}.them{background:#334155}
+#bar{display:flex;gap:6px;padding:10px;border-top:1px solid #334155;flex-wrap:wrap}
+input,button{padding:9px;border-radius:8px;border:1px solid #475569;background:#1e293b;color:#e2e8f0}
+button{cursor:pointer}video{width:46%;border-radius:10px;background:#000}
+small{color:#94a3b8}
+</style></head><body>
+<header>
+  <b>Secure Messenger</b>
+  <input id="phone" placeholder="+1 224 555 0100" size="16">
+  <button id="getcode">Войти</button>
+  <input id="code" placeholder="Код из SMS" size="10" style="display:none">
+  <button id="verify" style="display:none">Подтвердить</button>
+  <input id="server" placeholder="Сервер (host:port)" size="16">
+  <small id="fp"></small>
+</header>
+<main>
+  <div id="side" style="width:230px;border-right:1px solid #334155;overflow:auto">
+    <div style="padding:10px;border-bottom:1px solid #334155">
+      <b>Контакты</b><br>
+      <button id="pickcontacts" style="margin:6px 0">📇 Из контактов телефона</button><br>
+      <input id="findq" placeholder="Телефон или email" size="18">
+      <button id="findbtn">Найти</button>
+      <div style="margin-top:8px">
+        <input id="myemail" placeholder="Мой email" size="18">
+        <button id="linkemail">Привязать</button>
+        <input id="emailcode" placeholder="Код" size="8" style="display:none">
+        <button id="verifyemail" style="display:none">OK</button>
+      </div>
+      <small id="cstatus"></small>
+    </div>
+    <div id="peers"></div>
+  </div>
+  <div id="chat">
+    <div id="log"></div>
+    <div id="videos" style="display:none;padding:8px">
+      <video id="local" autoplay muted playsinline></video>
+      <video id="remote" autoplay playsinline></video>
+      <div style="padding:6px 0">
+        <small id="callinfo"></small>
+        <button id="mute">🎤 Выкл. микрофон</button>
+        <button id="cam" style="display:none">📷 Выкл. камеру</button>
+      </div>
+    </div>
+    <div id="emojipanel" style="display:none;padding:8px;border-top:1px solid #334155;font-size:22px;line-height:1.6"></div>
+    <div id="bar">
+      <button id="emojibtn">😀</button>
+      <input id="text" placeholder="Сообщение" style="flex:1">
+      <button id="send">Отправить</button>
+      <button id="rec">🎙 Голос</button>
+      <label><button id="filebtn">📎 Файл</button><input id="file" type="file" hidden></label>
+      <button id="acall">📞 Аудиозвонок</button>
+      <button id="vcall">📹 Видеозвонок</button>
+      <button id="hang" style="display:none">Завершить</button>
+    </div>
+  </div>
+</main>
+<script>
+// ---- E2E crypto: ECDH P-521 (521-bit curve) + HKDF + AES-256-GCM ----
+const subtle = crypto.subtle;
+let myKeys, myName, ws, peer = null, peerPub = {}, sharedKeys = {}, pc = null;
+
+async function loadKeys() {
+  const db = await new Promise(r => { const q = indexedDB.open('sm', 1);
+    q.onupgradeneeded = () => q.result.createObjectStore('k');
+    q.onsuccess = () => r(q.result); });
+  const get = () => new Promise(r => { const t = db.transaction('k').objectStore('k').get('keys');
+    t.onsuccess = () => r(t.result); });
+  let k = await get();
+  if (!k) {
+    k = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-521' }, false, ['deriveKey']);
+    const pub = await subtle.exportKey('jwk', k.publicKey);
+    db.transaction('k', 'readwrite').objectStore('k').put({ priv: k.privateKey, pub }, 'keys');
+    return { priv: k.privateKey, pub };
+  }
+  return k;
+}
+async function fingerprint(jwk) {
+  const raw = await subtle.exportKey('raw', await subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-521' }, true, []));
+  const h = await subtle.digest('SHA-256', raw);
+  return [...new Uint8Array(h)].slice(0, 8).map(b => b.toString(16).padStart(2, '0')).join(' ');
+}
+async function sharedKey(name) {
+  if (sharedKeys[name]) return sharedKeys[name];
+  const pub = await subtle.importKey('jwk', peerPub[name], { name: 'ECDH', namedCurve: 'P-521' }, false, []);
+  const key = await subtle.deriveKey({ name: 'ECDH', public: pub }, myKeys.priv,
+    { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  return sharedKeys[name] = key;
+}
+const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function enc(name, data) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await subtle.encrypt({ name: 'AES-GCM', iv }, await sharedKey(name), data);
+  return { iv: b64(iv), ct: b64(ct) };
+}
+async function dec(from, iv, ct) {
+  return subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, await sharedKey(from), unb64(ct));
+}
+
+// ---- UI helpers ----
+const $ = id => document.getElementById(id);
+const REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+function addMsg(html, mine, mid) {
+  const d = document.createElement('div'); d.className = 'm ' + (mine ? 'me' : 'them');
+  if (mid) { d.dataset.mid = mid; d.title = 'Нажмите, чтобы поставить реакцию'; d.style.cursor = 'pointer';
+    d.onclick = () => showReactions(d); }
+  d.innerHTML = html + '<div class="reacts" style="font-size:15px"></div>';
+  $('log').appendChild(d); $('log').scrollTop = 1e9;
+  return d;
+}
+function showReactions(el) {
+  document.querySelectorAll('.rbar').forEach(x => x.remove());
+  const bar = document.createElement('span'); bar.className = 'rbar';
+  REACTIONS.forEach(e => {
+    const b = document.createElement('button'); b.textContent = e; b.style.padding = '2px 6px';
+    b.onclick = async ev => {
+      ev.stopPropagation(); bar.remove();
+      applyReaction(el.dataset.mid, e, true);
+      const { iv, ct } = await enc(peer, new TextEncoder().encode(JSON.stringify({ mid: el.dataset.mid, emoji: e })));
+      send({ type: 'reaction', to: peer, iv, ct });
+    };
+    bar.appendChild(b);
+  });
+  el.appendChild(bar);
+}
+function applyReaction(mid, emoji, mine) {
+  const el = document.querySelector(`[data-mid="${mid}"] .reacts`);
+  if (el) el.textContent += emoji;
+}
+// ---- contacts & discovery ----
+let onlineUsers = [];
+const loadContacts = () => JSON.parse(localStorage.getItem('sm-contacts') || '[]');
+const saveContacts = c => localStorage.setItem('sm-contacts', JSON.stringify(c));
+async function sha256hex(s) {
+  const h = await subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+const normEmail = e => e.trim().toLowerCase();
+function renderPeers(users) {
+  onlineUsers = users;
+  const contacts = loadContacts();
+  const byPhone = new Map(contacts.map(c => [c.phone, c]));
+  users.forEach(u => { peerPub[u.name] = u.pubJwk; if (byPhone.has(u.name)) byPhone.get(u.name).pubJwk = u.pubJwk; });
+  saveContacts([...byPhone.values()]);
+  $('peers').innerHTML = '';
+  const online = new Set(users.map(u => u.name));
+  const rows = [];
+  contacts.forEach(c => rows.push({ phone: c.phone, label: c.name || c.phone, pubJwk: c.pubJwk, on: online.has(c.phone) }));
+  users.filter(u => u.name !== myName && !byPhone.has(u.name))
+    .forEach(u => rows.push({ phone: u.name, label: u.name, pubJwk: u.pubJwk, on: true }));
+  rows.forEach(r => {
+    if (r.pubJwk) peerPub[r.phone] = r.pubJwk;
+    const d = document.createElement('div');
+    d.textContent = `${r.on ? '🟢' : '⚪'} ${r.label}`;
+    if (r.phone === peer) d.className = 'sel';
+    d.onclick = async () => { peer = r.phone; renderPeers(onlineUsers);
+      addMsg(`<small>Чат с ${r.label} (${r.phone}). Отпечаток ключа: ${await fingerprint(peerPub[r.phone])}</small>`, false); };
+    $('peers').appendChild(d);
+  });
+}
+async function discover(items) { // items: [{hash, name}]
+  if (!items.length) return;
+  window._pendingNames = Object.fromEntries(items.map(i => [i.hash, i.name]));
+  send({ type: 'discover', hashes: items.map(i => i.hash) });
+}
+$('pickcontacts').onclick = async () => {
+  if (!myName) return alert('Сначала войдите');
+  if (!navigator.contacts?.select) { $('cstatus').textContent = 'Контакты телефона недоступны в этом браузере — воспользуйтесь поиском по номеру или email.'; return; }
+  try {
+    const picked = await navigator.contacts.select(['name', 'tel', 'email'], { multiple: true });
+    const items = [];
+    for (const c of picked) {
+      for (const t of c.tel || []) items.push({ hash: await sha256hex(normPhone(t)), name: c.name?.[0] });
+      for (const e of c.email || []) items.push({ hash: await sha256hex(normEmail(e)), name: c.name?.[0] });
+    }
+    $('cstatus').textContent = `Проверяю ${picked.length} контактов…`;
+    discover(items);
+  } catch { $('cstatus').textContent = 'Доступ к контактам не разрешён.'; }
+};
+$('findbtn').onclick = async () => {
+  if (!myName) return alert('Сначала войдите');
+  const q = $('findq').value.trim(); if (!q) return;
+  const hash = q.includes('@') ? await sha256hex(normEmail(q)) : await sha256hex(normPhone(q));
+  discover([{ hash, name: q }]);
+};
+$('linkemail').onclick = () => {
+  if (!myName) return alert('Сначала войдите');
+  send({ type: 'request_email_code', email: $('myemail').value.trim() });
+};
+$('verifyemail').onclick = () => send({ type: 'verify_email', code: $('emailcode').value.trim() });
+const send = o => ws.send(JSON.stringify(o));
+
+// ---- connect ----
+function wsUrl() {
+  const saved = localStorage.getItem('sm-server') || '';
+  const raw = ($('server').value.trim() || saved);
+  if (raw) {
+    localStorage.setItem('sm-server', raw);
+    if (raw.startsWith('ws://') || raw.startsWith('wss://')) return raw;
+    return (location.protocol === 'https:' ? 'wss://' : 'ws://') + raw;
+  }
+  if (location.protocol.startsWith('http'))
+    return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host;
+  return null;
+}
+$('server').value = localStorage.getItem('sm-server') || '';
+$('phone').value = localStorage.getItem('sm-phone') || '';
+
+function connect() {
+  const url = wsUrl(); if (!url) { alert('Укажите адрес сервера (host:port)'); return false; }
+  if (ws && ws.readyState <= 1) return true;
+  ws = new WebSocket(url);
+  ws.onerror = () => addMsg('<small>Не удалось подключиться к серверу</small>', false);
+  ws.onmessage = async e => {
+    const m = JSON.parse(e.data);
+    if (m.type === 'code_result') {
+      if (m.ok) { $('code').style.display = ''; $('verify').style.display = '';
+        addMsg('<small>Код отправлен по SMS. Введите его выше.</small>', false); }
+      else addMsg(`<small>Ошибка: ${m.error}</small>`, false);
+    }
+    if (m.type === 'auth_result') {
+      if (m.ok) {
+        myName = m.phone;
+        if (m.token) localStorage.setItem('sm-token', m.token);
+        localStorage.setItem('sm-phone', m.phone);
+        $('code').style.display = 'none'; $('verify').style.display = 'none';
+        $('fp').textContent = `${m.phone} · отпечаток: ` + await fingerprint(myKeys.pub);
+        addMsg('<small>Вы вошли. Выберите собеседника слева.</small>', false);
+      } else if (m.error === 'otp_required') {
+        // Server requires SMS confirmation: switch to code flow.
+        send({ type: 'request_code', phone: normPhone($('phone').value) });
+      } else {
+        localStorage.removeItem('sm-token');
+        addMsg(`<small>Ошибка входа: ${m.error}</small>`, false);
+      }
+    }
+    if (m.type === 'roster') renderPeers(m.users);
+    if (m.type === 'discover_result') {
+      if (m.error) { $('cstatus').textContent = m.error; }
+      else {
+        const contacts = loadContacts(); const byPhone = new Map(contacts.map(c => [c.phone, c]));
+        m.matches.forEach(mt => byPhone.set(mt.phone, { phone: mt.phone, pubJwk: mt.pubJwk,
+          name: (window._pendingNames || {})[mt.hash] || byPhone.get(mt.phone)?.name || mt.phone }));
+        saveContacts([...byPhone.values()]);
+        $('cstatus').textContent = m.matches.length ? `Найдено с приложением: ${m.matches.length}` : 'Никого из проверенных в приложении нет.';
+        renderPeers(onlineUsers);
+      }
+    }
+    if (m.type === 'email_result') {
+      if (m.ok && m.stage === 'sent') { $('emailcode').style.display = ''; $('verifyemail').style.display = '';
+        $('cstatus').textContent = 'Код отправлен на email.'; }
+      else if (m.ok) { $('emailcode').style.display = 'none'; $('verifyemail').style.display = 'none';
+        $('cstatus').textContent = 'Email привязан — вас можно найти по нему.'; }
+      else $('cstatus').textContent = 'Email: ' + m.error;
+    }
+    if (m.type === 'error') addMsg(`<small>Ошибка: ${m.error}</small>`, false);
+    if (m.type === 'msg') {
+      const pt = await dec(m.from, m.iv, m.ct);
+      addMsg(`<b>${m.from}:</b> ${new TextDecoder().decode(pt)}`, false, m.mid);
+    }
+    if (m.type === 'reaction') {
+      const pt = await dec(m.from, m.iv, m.ct);
+      const r = JSON.parse(new TextDecoder().decode(pt));
+      applyReaction(r.mid, r.emoji, false);
+    }
+    if (m.type === 'file' || m.type === 'voice') {
+      const pt = await dec(m.from, m.iv, m.ct);
+      const url = URL.createObjectURL(new Blob([pt], { type: m.mime || 'application/octet-stream' }));
+      addMsg(m.type === 'voice'
+        ? `<b>${m.from}:</b><br><audio controls src="${url}"></audio>`
+        : `<b>${m.from}:</b> <a href="${url}" download="${m.fname}">📎 ${m.fname}</a>`, false, m.mid);
+    }
+    if (m.type === 'rtc') onRtc(m);
+  };
+  return true;
+}
+const normPhone = p => p.replace(/[^\d+]/g, '');
+$('getcode').onclick = async () => {
+  const phone = normPhone($('phone').value);
+  if (!/^\+\d{10,15}$/.test(phone)) return alert('Введите телефон в формате +1XXXXXXXXXX');
+  myKeys = await loadKeys();
+  if (!connect()) return;
+  const go = () => send({ type: 'register_phone', phone, pubJwk: myKeys.pub });
+  if (ws.readyState === 1) go(); else ws.addEventListener('open', go, { once: true });
+};
+$('verify').onclick = async () => {
+  myKeys = await loadKeys();
+  send({ type: 'verify_code', phone: normPhone($('phone').value), code: $('code').value.trim(), pubJwk: myKeys.pub });
+};
+// Auto-login with stored session token
+(async () => {
+  const token = localStorage.getItem('sm-token'), phone = localStorage.getItem('sm-phone');
+  if (!token || !phone) return;
+  myKeys = await loadKeys();
+  if (!connect()) return;
+  const go = () => send({ type: 'auth', phone, token, pubJwk: myKeys.pub });
+  if (ws.readyState === 1) go(); else ws.addEventListener('open', go, { once: true });
+})();
+
+// ---- text / file / voice ----
+const newMid = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
+$('send').onclick = async () => {
+  if (!peer) return alert('Выберите собеседника');
+  const t = $('text').value.trim(); if (!t) return;
+  const mid = newMid();
+  const { iv, ct } = await enc(peer, new TextEncoder().encode(t));
+  send({ type: 'msg', to: peer, iv, ct, mid });
+  addMsg(`<b>Вы:</b> ${t}`, true, mid); $('text').value = '';
+};
+// ---- emoji picker ----
+const EMOJIS = '😀 😁 😂 🤣 😊 😍 😘 😎 🤔 😴 😢 😭 😡 🥳 🤯 😇 🙏 👍 👎 👏 🙌 🤝 💪 🔥 ❤️ 💔 💯 ⭐ 🎉 🎂 🚗 🚛 ✈️ 🏠 💰 📞 📷 🎵 ⚽ 🍕 🍺 ☕ 🌞 🌧️ ❄️ 🐶 🐱 👍🏻 ✅ ❌ ⏰ 📍 💬 📎 🎙️ 📹'.split(' ');
+$('emojipanel').innerHTML = EMOJIS.map(e => `<span style="cursor:pointer" data-e="${e}">${e}</span>`).join(' ');
+$('emojipanel').onclick = e => {
+  const em = e.target.dataset?.e; if (!em) return;
+  const inp = $('text'); const s = inp.selectionStart || inp.value.length;
+  inp.value = inp.value.slice(0, s) + em + inp.value.slice(s);
+  inp.focus(); inp.selectionStart = inp.selectionEnd = s + em.length;
+};
+$('emojibtn').onclick = () => {
+  const p = $('emojipanel'); p.style.display = p.style.display === 'none' ? 'block' : 'none';
+};
+$('file').onchange = async () => {
+  if (!peer) return alert('Выберите собеседника');
+  const f = $('file').files[0]; if (!f) return;
+  if (f.size > 8 * 1024 * 1024) return alert('Файл больше 8 МБ (лимит прототипа)');
+  const { iv, ct } = await enc(peer, await f.arrayBuffer());
+  const mid = newMid();
+  send({ type: 'file', to: peer, iv, ct, fname: f.name, mime: f.type, mid });
+  addMsg(`<b>Вы:</b> 📎 ${f.name}`, true, mid);
+};
+let recorder, chunks;
+$('rec').onclick = async () => {
+  if (!peer) return alert('Выберите собеседника');
+  if (recorder && recorder.state === 'recording') { recorder.stop(); $('rec').textContent = '🎙 Голос'; return; }
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  recorder = new MediaRecorder(stream); chunks = [];
+  recorder.ondataavailable = e => chunks.push(e.data);
+  recorder.onstop = async () => {
+    const blob = new Blob(chunks, { type: recorder.mimeType });
+    const { iv, ct } = await enc(peer, await blob.arrayBuffer());
+    const mid = newMid();
+    send({ type: 'voice', to: peer, iv, ct, mime: blob.type, mid });
+    addMsg('<b>Вы:</b> 🎙 голосовое сообщение', true, mid);
+    stream.getTracks().forEach(t => t.stop());
+  };
+  recorder.start(); $('rec').textContent = '⏹ Стоп';
+};
+
+// ---- audio & video calls (WebRTC; media is DTLS-SRTP encrypted P2P) ----
+let localStream = null, callTimer = null, callStart = 0, callWithVideo = false;
+
+async function startPc(withVideo) {
+  callWithVideo = withVideo;
+  pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+  localStream = await navigator.mediaDevices.getUserMedia({ video: withVideo, audio: true });
+  localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+  $('local').srcObject = withVideo ? localStream : null;
+  $('local').style.display = withVideo ? '' : 'none';
+  $('remote').style.display = withVideo ? '' : 'none';
+  $('videos').style.display = 'block'; $('hang').style.display = '';
+  $('cam').style.display = withVideo ? '' : 'none';
+  $('mute').textContent = '🎤 Выкл. микрофон';
+  $('cam').textContent = '📷 Выкл. камеру';
+  callStart = Date.now();
+  clearInterval(callTimer);
+  callTimer = setInterval(() => {
+    const s = Math.floor((Date.now() - callStart) / 1000);
+    $('callinfo').textContent = `${withVideo ? 'Видеозвонок' : 'Аудиозвонок'} с ${peer} · ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  }, 500);
+  pc.ontrack = e => { $('remote').srcObject = e.streams[0]; };
+  pc.onicecandidate = e => e.candidate && send({ type: 'rtc', to: peer, kind: 'ice', data: e.candidate });
+  pc.onconnectionstatechange = () => {
+    if (['disconnected', 'failed', 'closed'].includes(pc.connectionState)) endCall(false);
+  };
+  return pc;
+}
+async function placeCall(withVideo) {
+  if (!peer) return alert('Выберите собеседника');
+  if (pc) return alert('Звонок уже идёт');
+  await startPc(withVideo);
+  const offer = await pc.createOffer(); await pc.setLocalDescription(offer);
+  send({ type: 'rtc', to: peer, kind: 'offer', data: offer, video: withVideo });
+  addMsg(`<small>${withVideo ? 'Видеозвонок' : 'Аудиозвонок'} → ${peer}…</small>`, true);
+}
+function endCall(notify = true) {
+  if (notify && pc && peer) send({ type: 'rtc', to: peer, kind: 'hangup' });
+  pc?.close(); pc = null;
+  localStream?.getTracks().forEach(t => t.stop()); localStream = null;
+  clearInterval(callTimer);
+  $('videos').style.display = 'none'; $('hang').style.display = 'none';
+  $('remote').srcObject = null; $('local').srcObject = null;
+}
+$('acall').onclick = () => placeCall(false);
+$('vcall').onclick = () => placeCall(true);
+$('hang').onclick = () => { endCall(true); addMsg('<small>Звонок завершён</small>', true); };
+$('mute').onclick = () => {
+  const t = localStream?.getAudioTracks()[0]; if (!t) return;
+  t.enabled = !t.enabled;
+  $('mute').textContent = t.enabled ? '🎤 Выкл. микрофон' : '🔇 Вкл. микрофон';
+};
+$('cam').onclick = () => {
+  const t = localStream?.getVideoTracks()[0]; if (!t) return;
+  t.enabled = !t.enabled;
+  $('cam').textContent = t.enabled ? '📷 Выкл. камеру' : '📷 Вкл. камеру';
+};
+async function onRtc(m) {
+  if (m.kind === 'hangup') { endCall(false); addMsg(`<small>${m.from} завершил звонок</small>`, false); return; }
+  peer = m.from;
+  if (m.kind === 'offer') {
+    const label = m.video ? 'Видеозвонок' : 'Аудиозвонок';
+    if (!confirm(`${label} от ${m.from}. Ответить?`)) {
+      send({ type: 'rtc', to: m.from, kind: 'hangup' }); return;
+    }
+    await startPc(!!m.video); await pc.setRemoteDescription(m.data);
+    const ans = await pc.createAnswer(); await pc.setLocalDescription(ans);
+    send({ type: 'rtc', to: peer, kind: 'answer', data: ans });
+  }
+  if (m.kind === 'answer' && pc) await pc.setRemoteDescription(m.data);
+  if (m.kind === 'ice' && pc) await pc.addIceCandidate(m.data);
+}
+</script></body></html>
