@@ -14,5 +14,5 @@ jobs:
       - name: Build (unsigned check; signed IPA needs Apple certs in secrets)
         working-directory: ios/App
         run: |
-          xcodebuild -workspace App.xcworkspace -scheme App -configuration Release \
+          xcodebuild -project App.xcodeproj -scheme App -configuration Release \
             -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
